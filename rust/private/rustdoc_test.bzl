@@ -16,8 +16,10 @@
 
 load("@rules_cc//cc:find_cc_toolchain.bzl", "use_cc_toolchain")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
+load("//rust/private:clippy.bzl", "ClippyFlagsInfo", "clippy_config_directory")
+load("//rust/private:clippy_toolchain.bzl", "find_clippy")
 load("//rust/private:common.bzl", "rust_common")
-load("//rust/private:providers.bzl", "CrateInfo")
+load("//rust/private:providers.bzl", "CrateInfo", "LintsInfo")
 load("//rust/private:rustdoc.bzl", "rustdoc_compile_action")
 load("//rust/private:rustdoc_toolchain.bzl", "find_rustdoc")
 load("//rust/private:utils.bzl", "dedent", "find_toolchain", "transform_deps")
@@ -110,6 +112,23 @@ def _rlocationpath(file, workspace_name):
         return file.short_path.removeprefix("../")
     return "{}/{}".format(workspace_name, file.short_path)
 
+def _add_clippy_flags(ctx, clippy_toolchain, wrapper_args):
+    crate = ctx.attr.crate
+    flags = []
+    files = []
+    if LintsInfo in crate:
+        lints = crate[LintsInfo]
+        flags = lints.rustc_lint_flags + lints.clippy_lint_flags
+        files = lints.rustc_lint_files + lints.clippy_lint_files
+
+    command_line_flags = ctx.attr._clippy_flags[ClippyFlagsInfo].clippy_flags + ctx.attr._clippy_flag[ClippyFlagsInfo].clippy_flags
+    if not (flags or files or command_line_flags):
+        flags = ["-Dwarnings"]
+    wrapper_args.add_all(clippy_toolchain.extra_clippy_flags + flags, before_each = "--doctest-build-arg")
+    wrapper_args.add_all(files, before_each = "--doctest-build-args-file")
+    wrapper_args.add_all(command_line_flags, before_each = "--doctest-build-arg")
+    return files
+
 def _compiled_rust_doc_test_impl(ctx, toolchain, rustdoc_toolchain, crate_info):
     """Implementation for rust_doc_test using pre-compiled doc test binaries.
 
@@ -140,6 +159,18 @@ def _compiled_rust_doc_test_impl(ctx, toolchain, rustdoc_toolchain, crate_info):
     rustdoc_flags.add_all([doctest_dir], expand_directories = False)
     rustdoc_flags.add_all(ctx.attr.rustdoc_flags)
 
+    wrapper_args = ctx.actions.args()
+    wrapper_args.add("--test-metadata", test_metadata)
+
+    clippy_toolchain = None
+    clippy_lint_files = []
+    if ctx.attr.clippy:
+        clippy_toolchain = find_clippy(ctx, toolchain)
+        if not clippy_toolchain:
+            fail("{}: no `clippy_toolchain` is registered for the current platform and the `rust_toolchain` has no `clippy_driver`".format(ctx.label))
+        rustdoc_flags.add("--test-builder", clippy_toolchain.clippy_driver)
+        clippy_lint_files = _add_clippy_flags(ctx, clippy_toolchain, wrapper_args)
+
     action = rustdoc_compile_action(
         ctx = ctx,
         rust_toolchain = toolchain,
@@ -150,8 +181,16 @@ def _compiled_rust_doc_test_impl(ctx, toolchain, rustdoc_toolchain, crate_info):
         force_depend_on_objects = True,
     )
 
-    wrapper_args = ctx.actions.args()
-    wrapper_args.add("--test-metadata", test_metadata)
+    inputs = action.inputs
+    supports_path_mapping = action.supports_path_mapping
+    if clippy_toolchain:
+        config = ctx.file._clippy_config
+        action.env["CLIPPY_CONF_DIR"] = "${{pwd}}/{}".format(clippy_config_directory(config))
+        inputs = depset([config] + clippy_lint_files, transitive = [inputs, clippy_toolchain.all_files])
+
+        # CLIPPY_CONF_DIR is a string, so Bazel cannot map a generated path.
+        supports_path_mapping = supports_path_mapping and config.is_source
+
     wrapper_args.add("--")
     wrapper_args.add(action.executable)
 
@@ -160,12 +199,12 @@ def _compiled_rust_doc_test_impl(ctx, toolchain, rustdoc_toolchain, crate_info):
         progress_message = "Compiling Rustdoc tests for %{label} (RustdocTestCompile)",
         outputs = [doctest_dir, test_metadata],
         executable = ctx.executable._rustdoc_compile_wrapper,
-        inputs = action.inputs,
+        inputs = inputs,
         env = action.env,
         arguments = [wrapper_args] + action.arguments,
         tools = action.tools + [action.executable],
         toolchain = Label("//rust:toolchain_type"),
-        execution_requirements = {"supports-path-mapping": ""} if action.supports_path_mapping else None,
+        execution_requirements = {"supports-path-mapping": ""} if supports_path_mapping else None,
     )
 
     test_runner = ctx.actions.declare_file(ctx.label.name + (".exe" if ctx.executable._test_runner_bin.extension == "exe" else ""))
@@ -190,9 +229,10 @@ def _compiled_rust_doc_test_impl(ctx, toolchain, rustdoc_toolchain, crate_info):
                 if lib.resolved_symlink_dynamic_library:
                     runtime_libraries.append(lib.resolved_symlink_dynamic_library)
 
-    return [
+    clippy_outputs = [doctest_dir, test_metadata] if clippy_toolchain else []
+    providers = [
         DefaultInfo(
-            files = depset([test_runner]),
+            files = depset([test_runner] + clippy_outputs),
             runfiles = ctx.runfiles(
                 files = [doctest_dir, test_metadata, ctx.executable._test_runner_bin] + runtime_libraries,
                 transitive_files = crate_info.compile_data,
@@ -210,6 +250,9 @@ def _compiled_rust_doc_test_impl(ctx, toolchain, rustdoc_toolchain, crate_info):
             },
         ),
     ]
+    if clippy_outputs:
+        providers.append(OutputGroupInfo(clippy_checks = depset(clippy_outputs)))
+    return providers
 
 def _legacy_rust_doc_test_impl(ctx, toolchain, rustdoc_toolchain, crate_info):
     """Existing implementation for rust_doc_test using a generated test runner script.
@@ -304,8 +347,11 @@ def _rust_doc_test_impl(ctx):
         fail("{}: no `rustdoc_toolchain` is registered for the current platform and the `rust_toolchain` has no `rust_doc`".format(ctx.label))
     crate_info = _create_crate_info(ctx)
 
+    if ctx.attr.clippy and toolchain.channel != "nightly":
+        fail("Clippy for documentation tests requires a nightly compiler.")
+
     use_compiled_doctest = (
-        toolchain._experimental_compile_rustdoc_tests and
+        (ctx.attr.clippy or toolchain._experimental_compile_rustdoc_tests) and
         toolchain.channel == "nightly"
     )
 
@@ -319,6 +365,9 @@ def _rust_doc_test_impl(ctx):
 rust_doc_test = rule(
     implementation = _rust_doc_test_impl,
     attrs = {
+        "clippy": attr.bool(
+            doc = "Compile documentation tests with Clippy during the build. Requires a nightly Rust toolchain. `bazel test` also runs the compiled tests.",
+        ),
         "crate": attr.label(
             doc = (
                 "The label of the target to generate code documentation for. " +
@@ -359,6 +408,16 @@ rust_doc_test = rule(
                 file of arguments to rustc: `@$(location //package:target)`.
             """),
         ),
+        "_clippy_config": attr.label(
+            allow_single_file = True,
+            default = Label("//rust/settings:clippy.toml"),
+        ),
+        "_clippy_flag": attr.label(
+            default = Label("//rust/settings:clippy_flag"),
+        ),
+        "_clippy_flags": attr.label(
+            default = Label("//rust/settings:clippy_flags"),
+        ),
         "_process_wrapper": attr.label(
             doc = "A process wrapper for running rustdoc on all platforms",
             cfg = "exec",
@@ -389,6 +448,7 @@ rust_doc_test = rule(
     toolchains = [
         str(Label("//rust:toolchain_type")),
         config_common.toolchain_type(rust_common.rustdoc_toolchain_type, mandatory = False),
+        config_common.toolchain_type(rust_common.clippy_toolchain_type, mandatory = False),
     ] + use_cc_toolchain(mandatory = False),
     doc = dedent("""\
         Runs Rust documentation tests.

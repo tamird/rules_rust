@@ -31,32 +31,52 @@ struct WrapperArgs {
     /// The rustdoc command and its arguments, everything that appeared
     /// after the `--` separator.
     child_args: Vec<String>,
+    /// Arguments to append to rustdoc, forwarded to its doctest compiler.
+    doctest_build_args: Vec<String>,
 }
 
 impl WrapperArgs {
     /// Parse command line arguments.
     fn parse() -> Self {
         let mut test_metadata_path: Option<String> = None;
-        let mut child_args: Vec<String> = Vec::new();
-        let mut past_separator = false;
+        let mut doctest_build_args = Vec::new();
 
         let mut args_iter = env::args().skip(1);
         while let Some(arg) = args_iter.next() {
-            if past_separator {
-                child_args.push(arg);
-            } else if arg == "--" {
-                past_separator = true;
-            } else if arg == "--test-metadata" {
-                test_metadata_path = args_iter.next();
-            } else {
-                eprintln!("Unknown wrapper flag: {}", arg);
-                exit(1);
+            match arg.as_str() {
+                "--" => break,
+                "--test-metadata" => test_metadata_path = args_iter.next(),
+                "--doctest-build-arg" => {
+                    let value = args_iter.next().expect("missing doctest build argument");
+                    doctest_build_args.push(format!("--doctest-build-arg={value}"));
+                }
+                "--doctest-build-args-file" => {
+                    let path = args_iter
+                        .next()
+                        .expect("missing doctest build arguments file");
+                    let contents = fs::read_to_string(&path).unwrap_or_else(|error| {
+                        eprintln!("Failed to read doctest build arguments from {path}: {error}");
+                        exit(1);
+                    });
+                    // Rustdoc puts --doctest-build-arg values in its own response
+                    // file, and rustc does not expand nested response files.
+                    doctest_build_args.extend(
+                        contents
+                            .lines()
+                            .map(|arg| format!("--doctest-build-arg={arg}")),
+                    );
+                }
+                _ => {
+                    eprintln!("Unknown wrapper flag: {}", arg);
+                    exit(1);
+                }
             }
         }
 
         Self {
             test_metadata_path,
-            child_args,
+            child_args: args_iter.collect(),
+            doctest_build_args,
         }
     }
 }
@@ -174,6 +194,7 @@ fn main() {
 
     let mut child = Command::new(&args.child_args[0])
         .args(&args.child_args[1..])
+        .args(&args.doctest_build_args)
         .stdout(if debug {
             Stdio::inherit()
         } else {

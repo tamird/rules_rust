@@ -1,0 +1,6 @@
+[package]
+name = "rustdoc_clippy_fixture"
+version = "0.0.0"
+
+[lints.clippy]
+print_stdout = "deny"

@@ -16,6 +16,9 @@ tooling that generates the [standard library docs][std_docs] and every crate on
   for hosting on a static site.
 - [rust_doc_test](./rust_doc_test.md) — Compile and run the code samples embedded
   in a crate's doc comments as tests, matching Cargo's `cargo test --doc` behavior.
+  Set `clippy = True` with a nightly toolchain to use Clippy when compiling
+  the examples. `bazel build` checks the examples, and `bazel test` also runs
+  them. The check uses the crate's lint config and the standard Clippy settings.
 
 ## Toolchain
 
